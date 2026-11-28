@@ -31,6 +31,20 @@ const main = async () => {
   check('calls run in call order',
     log.join(',') === 'start:first,end:first,start:bad,end:bad,start:third,end:third', log.join(','));
   check('a failed call reaches its own caller', (await b) === 'caught');
+
+  // Barge-in: cancel() drops the calls still waiting; the one already running is not touched here
+  // (its playback is killed by the speaker's own stop()).
+  const played: string[] = [];
+  const speak = sequential(async (text: string) => { played.push(text); await sleep(20); });
+  const first = speak('one');
+  const second = speak('two');
+  const third = speak('three');
+  await sleep(5);
+  speak.cancel();
+  await Promise.all([first, second, third]);
+  check('cancel drops the sentences queued behind the running one', played.join(',') === 'one', played.join(','));
+  await speak('after');
+  check('a call made after cancel runs', played.join(',') === 'one,after', played.join(','));
 };
 
 main().then(() => {

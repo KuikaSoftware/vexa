@@ -1549,20 +1549,23 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
     }, { on, platform }).catch(() => { /* L4: best-effort UI drive */ });
   };
 
+  // One speak at a time: two acts arriving together used to play their PCM over each other
+  // on tts_sink (and, in toggle mode, flip the meeting mic twice).
+  const speakInTurn = sequential(async (text: string, voice?: string): Promise<void> => {
+    if (!enabled) { console.error('[bot] speak ignored: voiceAgentEnabled is false'); return; }
+    console.log(`[bot] speak: "${text.slice(0, 60)}"`);
+    if (toggleMic) await setMic(true);                      // (a) unmute the meeting-UI mic button
+    // (b) synthesize via the TTS service + stream PCM to tts_sink → virtual_mic (the bot's mic).
+    await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
+    if (toggleMic) await setMic(false);                     // (c) re-mute after the tail
+  });
+
   return {
-    // One speak at a time: two acts arriving together used to play their PCM over each other
-    // on tts_sink (and, in toggle mode, flip the meeting mic twice).
-    speak: sequential(async (text: string, voice?: string): Promise<void> => {
-      if (!enabled) { console.error('[bot] speak ignored: voiceAgentEnabled is false'); return; }
-      console.log(`[bot] speak: "${text.slice(0, 60)}"`);
-      if (toggleMic) await setMic(true);                      // (a) unmute the meeting-UI mic button
-      // (b) synthesize via the TTS service + stream PCM to tts_sink → virtual_mic (the bot's mic).
-      await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
-      if (toggleMic) await setMic(false);                     // (c) re-mute after the tail
-    }),
+    speak: speakInTurn,
     async stop(): Promise<void> {
       if (!enabled) return;
-      tts.stop();                                             // barge-in: kill playback + re-mute tts_sink
+      speakInTurn.cancel();                                   // barge-in: drop the queued sentences…
+      tts.stop();                                             // …and kill playback + re-mute tts_sink
       if (toggleMic) await setMic(false);
       console.log('[bot] speak_stop');
     },
