@@ -44,20 +44,38 @@ export interface TtsPlayback {
 export interface TtsPlaybackOptions {
   /** Mute tts_sink/virtual_mic between speaks (the default). False keeps the mic path open. */
   muteBetweenSpeaks?: boolean;
+  /** The PCM player (tests); paplay into tts_sink by default. */
+  player?: () => ChildProcess;
 }
 
 /** Build a TtsPlayback that streams the TTS service's PCM straight to paplay. */
 export function createTtsPlayback(
   log: (m: string) => void = () => { /* */ },
-  { muteBetweenSpeaks = true }: TtsPlaybackOptions = {},
+  {
+    muteBetweenSpeaks = true,
+    player = () => spawn('paplay', PAPLAY_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] }),
+  }: TtsPlaybackOptions = {},
 ): TtsPlayback {
   let proc: ChildProcess | null = null;
+  // The sentence being fetched or played: stop() aborts its request too, not only the player. A
+  // stop that came while the request waited for its first chunk used to play the whole sentence
+  // over the person who had just said "dur" (review 28.11).
+  let current: { req: http.ClientRequest; res?: http.IncomingMessage; resolve: () => void } | null = null;
+  let stops = 0;
   const setMute = (muted: boolean): void => { if (muteBetweenSpeaks) setTtsMute(muted, log); };
 
   const stop = (): void => {
+    stops++;
     if (proc) {
       try { proc.stdin?.destroy(); proc.kill('SIGKILL'); } catch { /* */ }
       proc = null;
+    }
+    const c = current;
+    current = null;
+    if (c) {
+      c.req.destroy();
+      c.res?.destroy();                               // the runner sees the hang-up and lets go
+      c.resolve();
     }
     setMute(true);
   };
@@ -76,6 +94,9 @@ export function createTtsPlayback(
     const token = process.env.TTS_API_TOKEN?.trim();
     if (token) headers['X-API-Key'] = token;
 
+    const mine = stops;
+    type InFlight = { req: http.ClientRequest; res?: http.IncomingMessage; resolve: () => void };
+    let mineInFlight: InFlight | null = null;
     await new Promise<void>((resolve) => {
       const req = (url.protocol === 'https:' ? https : http).request({
         hostname: url.hostname,
@@ -84,23 +105,34 @@ export function createTtsPlayback(
         method: 'POST',
         headers,
       }, (res) => {
+        if (mine !== stops) { res.destroy(); resolve(); return; }   // stopped while it was fetched
+        if (mineInFlight) mineInFlight.res = res;
         if (res.statusCode !== 200) {
           let body = ''; res.on('data', (c) => (body += c));
           res.on('end', () => { log(`[tts] service ${res.statusCode}: ${body.slice(0, 120)}`); resolve(); });
           return;
         }
         setMute(false);                               // open the mic only during playback
-        const p = spawn('paplay', PAPLAY_ARGS, { stdio: ['pipe', 'pipe', 'pipe'] });
+        const p = player();
         proc = p;
         p.stderr?.on('data', (d: Buffer) => log(`[tts] paplay: ${d.toString().trim()}`));
-        const done = () => { if (proc === p) proc = null; setMute(true); resolve(); };
+        const done = () => {
+          // A player killed by stop() was already muted there; the next sentence may be playing.
+          if (proc === p) { proc = null; setMute(true); }
+          res.destroy();
+          resolve();
+        };
         p.on('exit', done);
         p.on('error', (e) => { log(`[tts] paplay error: ${String(e)}`); done(); });
+        p.stdin?.on('error', () => { /* the player was killed mid-sentence */ });
         res.pipe(p.stdin!);                           // stream PCM straight to the mic sink
       });
-      req.on('error', (e) => { log(`[tts] request error: ${String(e)}`); resolve(); });
+      mineInFlight = { req, resolve };
+      current = mineInFlight;
+      req.on('error', (e) => { if (mine === stops) log(`[tts] request error: ${String(e)}`); resolve(); });
       req.write(postData); req.end();
     });
+    if (current === mineInFlight) current = null;
   };
 
   return { speak, stop };
