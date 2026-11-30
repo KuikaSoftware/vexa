@@ -1549,6 +1549,22 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
     }, { on, platform }).catch(() => { /* L4: best-effort UI drive */ });
   };
 
+  // Open mode keeps the bot's microphone on, but the meeting may turn it off: Meet mutes whoever
+  // joins a call of five or more, and a host can mute anyone. The room then heard nothing the
+  // agent said (live 30.11.2026). Before speaking the bot turns its microphone back on, and
+  // only if it is off: the control's own label says which ("Turn on microphone", "Unmute").
+  const ensureMicOn = async (): Promise<void> => {
+    const turnedOn = await page.evaluate(() => {
+      const doc = (globalThis as any).document;
+      const off = Array.from(doc?.querySelectorAll('[role="button"],button') ?? []).find((b: any) =>
+        /turn on microphone|unmute/i.test(b.getAttribute('aria-label') ?? '')) as any;
+      if (!off) return false;
+      off.click();
+      return true;
+    }).catch(() => false);
+    if (turnedOn) console.log('[bot] microphone was off in the meeting: turned it on to speak');
+  };
+
   // One speak at a time: two acts arriving together used to play their PCM over each other
   // on tts_sink (and, in toggle mode, flip the meeting mic twice).
   let stops = 0;
@@ -1557,6 +1573,7 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
     const mine = stops;
     console.log(`[bot] speak: "${text.slice(0, 60)}"`);
     if (toggleMic) await setMic(true);                      // (a) unmute the meeting-UI mic button
+    else await ensureMicOn();                               //     (open: only if the meeting muted it)
     if (mine !== stops) { if (toggleMic) await setMic(false); return; }   // stopped meanwhile
     // (b) synthesize via the TTS service + stream PCM to tts_sink → virtual_mic (the bot's mic).
     await tts.speak(text, voice).catch((e) => console.error(`[bot] speak: tts failed: ${String(e)}`));
