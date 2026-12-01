@@ -1549,21 +1549,7 @@ export function createSpeakController(page: Page, inv: Invocation): SpeakControl
     }, { on, platform }).catch(() => { /* L4: best-effort UI drive */ });
   };
 
-  // Open mode keeps the bot's microphone on, but the meeting may turn it off: Meet mutes whoever
-  // joins a call of five or more, and a host can mute anyone. The room then heard nothing the
-  // agent said (live 30.11.2026). Before speaking the bot turns its microphone back on, and
-  // only if it is off: the control's own label says which ("Turn on microphone", "Unmute").
-  const ensureMicOn = async (): Promise<void> => {
-    const turnedOn = await page.evaluate(() => {
-      const doc = (globalThis as any).document;
-      const off = Array.from(doc?.querySelectorAll('[role="button"],button') ?? []).find((b: any) =>
-        /turn on microphone|unmute/i.test(b.getAttribute('aria-label') ?? '')) as any;
-      if (!off) return false;
-      off.click();
-      return true;
-    }).catch(() => false);
-    if (turnedOn) console.log('[bot] microphone was off in the meeting: turned it on to speak');
-  };
+  const ensureMicOn = async (): Promise<void> => { await ensureMeetingMicOn(page); };
 
   // One speak at a time: two acts arriving together used to play their PCM over each other
   // on tts_sink (and, in toggle mode, flip the meeting mic twice).
@@ -1629,6 +1615,85 @@ export interface ChatSender {
 /** How long a sent line may take to show in Meet's message list before the send is a failure. */
 const GMEET_CHAT_LAND_WAIT_MS = Number(process.env.VEXA_GMEET_CHAT_LAND_WAIT_MS || 8000);
 
+/** A dismiss button inside a meeting dialog ("Got it", "Tamam"...). */
+const DIALOG_DISMISS_LABEL = /^(ok|okay|got it|dismiss|close|no thanks|not now|tamam|anladım|kapat|şimdi değil)$/i;
+
+/** Meet opens dialogs over the call (someone muted you, feature promos) whose scrim takes every
+ *  click: the microphone control under one timed out on a trusted click (live 01.12.2026), and the
+ *  chat toggle under one never opened the panel. Each open dialog's text is logged, then it is closed
+ *  with its own dismiss button through trusted input, else with Escape. Whether any was open. */
+export async function dismissMeetDialogs(page: Page): Promise<boolean> {
+  const MARK = 'data-vexa-dialog-dismiss';
+  const found = await page.evaluate(({ mark, src }: { mark: string; src: string }) => {
+    const doc = (globalThis as any).document;
+    const re = new RegExp(src, 'i');
+    doc?.querySelectorAll(`[${mark}]`).forEach((e: any) => e.removeAttribute(mark));
+    const dialogs = Array.from(doc?.querySelectorAll('[role="dialog"],[role="alertdialog"],[aria-modal="true"]') ?? [])
+      .filter((d: any) => { const r = d.getBoundingClientRect?.(); return !r || (r.width > 0 && r.height > 0); }) as any[];
+    if (!dialogs.length) return null;
+    const d = dialogs[dialogs.length - 1];
+    const btn = Array.from(d.querySelectorAll('button,[role="button"]') ?? []).find((b: any) =>
+      re.test((b.getAttribute('aria-label') || b.textContent || '').trim())) as any;
+    if (btn) btn.setAttribute(mark, '1');
+    return { text: String(d.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 160), button: !!btn };
+  }, { mark: MARK, src: DIALOG_DISMISS_LABEL.source }).catch(() => null);
+  if (!found) return false;
+  console.log(`[bot] meeting dialog over the call: "${found.text}" — closing it`);
+  try {
+    if (found.button) await page.locator(`[${MARK}]`).first().click({ timeout: 2000 });
+    else await page.keyboard.press('Escape');
+  } catch (e) {
+    console.error(`[bot] meeting dialog: closing it failed: ${String(e)}`);
+    await page.keyboard?.press('Escape').catch(() => { /* best-effort */ });
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  return true;
+}
+
+/** The meeting's own microphone control while it is off: its label says so ("Turn on microphone
+ *  (ctrl + d)" on Meet, "Unmute" on jitsi). Anchored, so a participant tile's control is never it. */
+const MIC_OFF_LABEL = /^(turn on microphone|unmute)\b/i;
+
+/** Marks the meeting's microphone control when it is off; whether one was found. */
+const markMicOff = (page: Page): Promise<boolean> => page.evaluate((src: string) => {
+  const doc = (globalThis as any).document;
+  const re = new RegExp(src, 'i');
+  doc?.querySelectorAll('[data-vexa-mic-off]').forEach((e: any) => e.removeAttribute('data-vexa-mic-off'));
+  const off = Array.from(doc?.querySelectorAll('[role="button"],button') ?? [])
+    .find((b: any) => re.test(b.getAttribute('aria-label') ?? '')) as any;
+  if (!off) return false;
+  off.setAttribute('data-vexa-mic-off', '1');
+  return true;
+}, MIC_OFF_LABEL.source).catch(() => false);
+
+/** Open mode keeps the bot's microphone on, but the meeting may turn it off: Meet mutes whoever joins
+ *  a call of five or more, and a host can mute anyone. Before speaking the bot turns it back on, only
+ *  if it is off, with trusted Playwright input: Meet ignores a page-side `element.click()`
+ *  (isTrusted=false), which left the control off while the log said it was on (live 01.12.2026, two
+ *  agents unheard for a whole meeting). Whether the microphone is on afterwards; a control still off
+ *  after the click (a host's lock) is logged as such, never as turned on. */
+export async function ensureMeetingMicOn(page: Page): Promise<boolean> {
+  if (!(await markMicOff(page))) return true;
+  if (typeof (page as { locator?: unknown }).locator !== 'function') return false;
+  await dismissMeetDialogs(page);
+  if (!(await markMicOff(page))) return true;
+  try {
+    await page.locator('[data-vexa-mic-off]').first().click({ timeout: 3000 });
+  } catch (e) {
+    console.error(`[bot] microphone: clicking the meeting's microphone control failed: ${String(e)}`);
+    return false;
+  }
+  for (let i = 0; i < 10; i++) {
+    if (!(await markMicOff(page))) {
+      console.log('[bot] microphone was off in the meeting: turned it on to speak');
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  console.error('[bot] microphone stays off after the click (the host may have locked it): the room will not hear this');
+  return false;
+}
+
 /** google_meet's trusted send: page-side lookup + marks, then Playwright input on the marks, then the
  *  landing check. Resolves the outcome, or null when the trusted path could not put the line out (the
  *  caller falls back to the page-side sender). */
@@ -1640,6 +1705,7 @@ async function sendGmeetTrusted(page: Page, text: string, landWaitMs: number): P
     return u?.awaitGmeetChatLanded ? !!(await u.awaitGmeetChatLanded(text, before, waitMs)) : false;
   }, { text, before: found?.before ?? 0, waitMs: landWaitMs });
   try {
+    await dismissMeetDialogs(page);
     found = await page.evaluate(async (text: string) => {
       const u = (globalThis as any).VexaBrowserUtils;
       if (!u?.prepareGmeetChatSend) return null;
